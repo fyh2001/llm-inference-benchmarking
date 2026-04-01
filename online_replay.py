@@ -25,8 +25,114 @@ from collections import Counter
 import uuid
 import signal
 
+try:
+    from pynvml import (
+        nvmlInit, nvmlShutdown,
+        nvmlDeviceGetCount,
+        nvmlDeviceGetHandleByIndex,
+        nvmlDeviceGetUtilizationRates,
+        nvmlDeviceGetMemoryInfo,
+        nvmlDeviceGetName,
+        nvmlDeviceGetPowerUsage,
+        nvmlDeviceGetPowerManagementLimit,
+    )
+    PYNVML_AVAILABLE = True
+except ImportError:
+    PYNVML_AVAILABLE = False
+
 # 全局变量
 global_result_collector = None
+global_gpu_monitor = None
+
+
+class GPUMonitor:
+    """后台线程定时采样 GPU 利用率和显存使用"""
+
+    def __init__(self, gpu_indices=None, interval=0.5):
+        if not PYNVML_AVAILABLE:
+            raise RuntimeError("pynvml is not installed. Run: pip install pynvml")
+        nvmlInit()
+        if gpu_indices is None:
+            gpu_indices = list(range(nvmlDeviceGetCount()))
+        self.handles = [(i, nvmlDeviceGetHandleByIndex(i)) for i in gpu_indices]
+        self.interval = interval
+        self._lock = threading.Lock()
+        self._gpu_util_samples: List[float] = []
+        self._mem_used_samples: List[float] = []
+        self._power_samples: List[float] = []
+        self._mem_total: float = 0.0
+        self._power_limit: float = 0.0
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+
+        if self.handles:
+            mem_info = nvmlDeviceGetMemoryInfo(self.handles[0][1])
+            self._mem_total = mem_info.total / (1024 ** 3)
+            try:
+                self._power_limit = nvmlDeviceGetPowerManagementLimit(self.handles[0][1]) / 1000.0
+            except Exception:
+                self._power_limit = 0.0
+
+    def start(self):
+        self._running = True
+        self._thread = threading.Thread(target=self._sample_loop, daemon=True)
+        self._thread.start()
+
+    def _sample_loop(self):
+        while self._running:
+            try:
+                utils = []
+                mems = []
+                powers = []
+                for _, handle in self.handles:
+                    util = nvmlDeviceGetUtilizationRates(handle)
+                    mem = nvmlDeviceGetMemoryInfo(handle)
+                    utils.append(util.gpu)
+                    mems.append(mem.used / (1024 ** 3))
+                    try:
+                        power = nvmlDeviceGetPowerUsage(handle) / 1000.0
+                        powers.append(power)
+                    except Exception:
+                        pass
+                avg_util = sum(utils) / len(utils)
+                avg_mem = sum(mems) / len(mems)
+                avg_power = sum(powers) / len(powers) if powers else 0.0
+                with self._lock:
+                    self._gpu_util_samples.append(avg_util)
+                    self._mem_used_samples.append(avg_mem)
+                    self._power_samples.append(avg_power)
+            except Exception:
+                pass
+            time.sleep(self.interval)
+
+    def get_and_reset(self):
+        """获取当前轮次的统计值并重置采样数据"""
+        with self._lock:
+            util_samples = self._gpu_util_samples.copy()
+            mem_samples = self._mem_used_samples.copy()
+            power_samples = self._power_samples.copy()
+            self._gpu_util_samples.clear()
+            self._mem_used_samples.clear()
+            self._power_samples.clear()
+
+        if not util_samples:
+            return 0.0, 0.0, 0.0, self._mem_total, 0.0, 0.0, self._power_limit
+        avg_util = sum(util_samples) / len(util_samples)
+        avg_mem = sum(mem_samples) / len(mem_samples)
+        max_mem = max(mem_samples)
+        avg_power = sum(power_samples) / len(power_samples) if power_samples else 0.0
+        max_power = max(power_samples) if power_samples else 0.0
+        return avg_util, avg_mem, max_mem, self._mem_total, avg_power, max_power, self._power_limit
+
+    def stop(self):
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=2)
+        try:
+            nvmlShutdown()
+        except Exception:
+            pass
+
 
 # Configure logging
 logging.basicConfig(
@@ -384,8 +490,8 @@ async def send_request(client, job):
         logger.error("Request timed out after 2s")
         return (job.request_id, "Exception", -1, -1, -1, -1, "Timeout")
     except Exception as e:
-        logger.error(f"Request failed: {e}")
-        return (job.request_id, "Exception", -1, -1, -1, -1, str(e))
+        logger.error(f"Request failed: {type(e).__name__}: {e}", exc_info=True)
+        return (job.request_id, "Exception", -1, -1, -1, -1, f"{type(e).__name__}: {e}")
     
 
 class ResultCollector:
@@ -457,15 +563,20 @@ class ResultCollector:
             self.elts.append(elapsed_time)
             actual_qps = self.jobs_processed / elapsed_time
             
+            gpu_stats = None
+            if global_gpu_monitor is not None:
+                gpu_stats = global_gpu_monitor.get_and_reset()
+            
             # 分析结果
             results_analysis(
                 self.query_results,
                 self.elts,
                 self.ep_config["model"],
-                qps=qps,  # 使用传入的目标QPS
-                actual_qps=actual_qps,  # 同时传入实际QPS
+                qps=qps,
+                actual_qps=actual_qps,
                 concur_requests=concur_requests,
                 json_output=args.json_output,
+                gpu_stats=gpu_stats,
             )
             
             # 重置统计
@@ -544,11 +655,14 @@ async def async_replay_loop(start_timestamp, start_time, ep_config: dict = None,
     finally:
         # 清理资源
         await client_manager.cleanup()
+        # 让事件循环处理残留的异步生成器清理任务，避免 "Task was destroyed but it is pending" 警告
+        await asyncio.sleep(0.1)
 
 async def replay_by_timestamp(client, result_collector, start_timestamp, start_time, round_duration, max_rounds=None, detailed_logs=False):
     """按原始时间戳重放请求"""
     current_second = None
     current_jobs = []
+    pending_tasks = set()
     
     try:
         while True:
@@ -594,9 +708,11 @@ async def replay_by_timestamp(client, result_collector, start_timestamp, start_t
                     for job in current_jobs:
                         send_time = time.perf_counter()
                         task = asyncio.create_task(send_request(client, job))
+                        pending_tasks.add(task)
                         
                         # 添加回调函数
                         def callback(task, job_request_id=job.request_id, job_send_time=send_time, job=job):
+                            pending_tasks.discard(task)
                             try:
                                 result = task.result()
                                 request_id, status, ttft, total_time, tokens_in, tokens_out, error = result
@@ -638,6 +754,10 @@ async def replay_by_timestamp(client, result_collector, start_timestamp, start_t
             if job_queue.empty() and not current_jobs:
                 await asyncio.sleep(0.1)  # 给一个机会让更多任务进来
                 if job_queue.empty():  # 二次确认
+                    if pending_tasks:
+                        logger.info(f"Waiting for {len(pending_tasks)} in-flight requests to complete...")
+                        await asyncio.gather(*pending_tasks, return_exceptions=True)
+                    
                     # 最后一次收集结果
                     result_collector.collect_results()
                     result_collector.check_and_report_metrics()
@@ -660,6 +780,7 @@ async def replay_by_qps(client, result_collector, target_qps, round_duration, ma
     # 初始化计时器和请求计数器
     last_request_time = time.perf_counter()
     expected_requests = 0
+    pending_tasks = set()
     
     try:
         while True:
@@ -685,9 +806,11 @@ async def replay_by_qps(client, result_collector, target_qps, round_duration, ma
                         job = job_queue.get()
                         send_time = time.perf_counter()
                         task = asyncio.create_task(send_request(client, job))
+                        pending_tasks.add(task)
                         
                         # 添加回调函数
                         def callback(task, job_request_id=job.request_id, job_send_time=send_time, job=job):
+                            pending_tasks.discard(task)
                             try:
                                 result = task.result()
                                 request_id, status, ttft, total_time, tokens_in, tokens_out, error = result
@@ -731,6 +854,10 @@ async def replay_by_qps(client, result_collector, target_qps, round_duration, ma
             if job_queue.empty():
                 await asyncio.sleep(0.1)  # 给一个机会让更多任务进来
                 if job_queue.empty():  # 二次确认
+                    if pending_tasks:
+                        logger.info(f"Waiting for {len(pending_tasks)} in-flight requests to complete...")
+                        await asyncio.gather(*pending_tasks, return_exceptions=True)
+                    
                     # 最后一次收集结果
                     result_collector.collect_results()
                     result_collector.check_and_report_metrics(qps=target_qps)
@@ -785,7 +912,7 @@ def replay_thread(ep_config: dict = None, replay_mode: str = "timestamp",
         raise
 
 def results_analysis(
-    query_results, elts, model, concur_requests=None, qps=None, actual_qps=None, json_output=None
+    query_results, elts, model, concur_requests=None, qps=None, actual_qps=None, json_output=None, gpu_stats=None
 ):
     """分析请求结果并输出性能指标"""
     print("-------------------------")
@@ -916,6 +1043,25 @@ def results_analysis(
         show_metric("Output Tokens per Minute", "tokens/min", pd.Series([output_tokens_per_minute]))
         show_metric("Success Rate", "%", pd.Series([success_rate]))
 
+        if gpu_stats is not None:
+            avg_util, avg_mem, max_mem, total_mem, avg_power, max_power, power_limit = gpu_stats
+            show_metric("GPU Utilization", "%", pd.Series([avg_util]))
+            show_metric("GPU Memory Used", "GB", pd.Series([avg_mem]))
+            show_metric("GPU Memory Peak", "GB", pd.Series([max_mem]))
+            show_metric("GPU Memory Total", "GB", pd.Series([total_mem]))
+            show_metric("GPU Power", "W", pd.Series([avg_power]))
+            show_metric("GPU Power Peak", "W", pd.Series([max_power]))
+            if power_limit > 0:
+                show_metric("GPU Power Limit", "W", pd.Series([power_limit]))
+            if json_output:
+                json_record["gpu_utilization_avg"] = avg_util
+                json_record["gpu_memory_used_avg_gb"] = avg_mem
+                json_record["gpu_memory_peak_gb"] = max_mem
+                json_record["gpu_memory_total_gb"] = total_mem
+                json_record["gpu_power_avg_w"] = avg_power
+                json_record["gpu_power_peak_w"] = max_power
+                json_record["gpu_power_limit_w"] = power_limit
+
         console.print(table)
 
     def error_analysis(df):
@@ -962,12 +1108,30 @@ def main(args, sample_start, sample_end):
         global global_result_collector
         global_result_collector = None
         
+        # 启动 GPU 监控
+        global global_gpu_monitor
+        if PYNVML_AVAILABLE:
+            try:
+                gpu_indices = None
+                if args.gpu_indices:
+                    gpu_indices = [int(i) for i in args.gpu_indices.split(",")]
+                global_gpu_monitor = GPUMonitor(gpu_indices=gpu_indices, interval=0.5)
+                global_gpu_monitor.start()
+                logger.info("GPU monitoring started")
+            except Exception as e:
+                logger.warning(f"Failed to start GPU monitoring: {e}")
+                global_gpu_monitor = None
+        else:
+            logger.info("pynvml not installed, GPU monitoring disabled. Install with: pip install pynvml")
+        
         # 注册全局信号处理函数
         def global_signal_handler(sig, frame):
             logger.info("收到中断信号，正在优雅退出...")
             if global_result_collector and args.detailed_logs:
                 logger.info("关闭详细日志文件...")
                 global_result_collector.save_detailed_results()
+            if global_gpu_monitor:
+                global_gpu_monitor.stop()
             logger.info("程序退出")
             sys.exit(0)
         
@@ -1004,6 +1168,10 @@ def main(args, sample_start, sample_end):
             # 关闭详细日志文件
             if global_result_collector and args.detailed_logs:
                 global_result_collector.save_detailed_results()
+            
+            # 停止 GPU 监控
+            if global_gpu_monitor:
+                global_gpu_monitor.stop()
         
     except KeyboardInterrupt:
         logger.info("Received keyboard interrupt, stopping threads")
@@ -1011,8 +1179,12 @@ def main(args, sample_start, sample_end):
         if global_result_collector and args.detailed_logs:
             logger.info("关闭详细日志文件...")
             global_result_collector.save_detailed_results()
+        if global_gpu_monitor:
+            global_gpu_monitor.stop()
     except Exception as e:
         logger.error(f"Error in main function: {e}")
+        if global_gpu_monitor:
+            global_gpu_monitor.stop()
         raise
 
 if __name__ == "__main__":
@@ -1053,6 +1225,9 @@ if __name__ == "__main__":
     # 是否记录详细请求数据并导出CSV
     parser.add_argument("--detailed-logs", action="store_true",
                         help="Enable detailed logging of each request with request-id, timestamps and token counts, saved as CSV")
+    # GPU 监控
+    parser.add_argument("--gpu-indices", type=str, default=None,
+                        help="Comma-separated GPU indices to monitor (e.g., '0,1'). Default: all GPUs")
     
     args = parser.parse_args()
     
