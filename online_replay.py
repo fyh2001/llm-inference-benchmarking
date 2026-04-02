@@ -40,6 +40,177 @@ try:
 except ImportError:
     PYNVML_AVAILABLE = False
 
+# GPU 规格表: {名称关键词: (峰值 FP16 TFLOPS, HBM 带宽 TB/s)}
+# 峰值 FLOPs 使用非稀疏 FP16/BF16 Tensor Core 峰值
+GPU_SPECS = {
+    "B200":   (4500, 8.0),
+    "B100":   (3500, 8.0),
+    "GB200":  (4500, 8.0),
+    "H200":   (989,  4.8),
+    "H100":   (989,  3.35),
+    "H800":   (989,  3.35),
+    "A100 80GB": (312, 2.0),
+    "A100":   (312, 1.555),
+    "A800":   (312, 2.0),
+    "A10G":   (125, 0.6),
+    "L40S":   (362, 0.864),
+    "L40":    (181, 0.864),
+    "L4":     (121, 0.3),
+    "4090":   (330, 1.008),
+    "4080":   (200, 0.717),
+    "3090":   (142, 0.936),
+}
+
+
+def lookup_gpu_specs(gpu_name: str):
+    """根据 GPU 名称查找峰值 FLOPs (TFLOPS) 和显存带宽 (TB/s)。
+    返回 (peak_tflops, hbm_bandwidth_tbs) 或 (None, None)。
+    """
+    if not gpu_name:
+        return None, None
+    name_upper = gpu_name.upper()
+    for key in GPU_SPECS:
+        if key.upper() in name_upper:
+            return GPU_SPECS[key]
+    return None, None
+
+
+# 量化方法 → 每参数字节数
+_QUANT_BYTES = {
+    "nvfp4": 0.5, "fp4": 0.5, "int4": 0.5, "w4": 0.5,
+    "nf4": 0.5, "gptq": 0.5, "awq": 0.5, "gguf_q4": 0.5,
+    "fp8": 1.0, "int8": 1.0, "w8": 1.0,
+    "fp16": 2.0, "float16": 2.0, "bf16": 2.0, "bfloat16": 2.0,
+    "fp32": 4.0, "float32": 4.0,
+}
+
+
+def auto_detect_model_params(model_name: str):
+    """自动检测模型的激活参数量 (十亿) 和每参数字节数。
+
+    检测策略:
+    1. 从模型名解析参数量（如 "35B", "A3B"）
+    2. 从 HuggingFace AutoConfig 获取 MoE 信息计算激活参数
+    3. 从 quantization_config 或模型名推断量化精度
+
+    返回 (num_active_params_b, bytes_per_param) — 任一字段检测失败则为 None。
+    """
+    num_active_params_b = None
+    bytes_per_param = None
+    total_params_b = None
+
+    # ---- 1. 从模型名解析参数量 ----
+    name_upper = model_name.upper().replace("/", " ")
+
+    # 匹配 "A3B", "A3.5B" 等 (MoE 激活参数)
+    active_match = re.search(r'[_\-\s]A(\d+\.?\d*)B', name_upper)
+    if active_match:
+        num_active_params_b = float(active_match.group(1))
+
+    # 匹配 "35B", "12B", "72B" 等 (总参数量), 排除 "A3B" 的匹配
+    total_match = re.search(r'(?<!A)(\d+\.?\d*)B(?!\w)', name_upper)
+    if total_match:
+        val = float(total_match.group(1))
+        if val >= 0.5:
+            total_params_b = val
+
+    # ---- 2. 从 HuggingFace 获取详细信息 ----
+    hf_config = None
+    try:
+        from transformers import AutoConfig
+        hf_config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
+    except Exception as e:
+        logger.warning(f"无法加载 HuggingFace config ({model_name}): {e}")
+
+    if hf_config is not None:
+        cfg = hf_config.to_dict()
+        # 处理嵌套 config (如 Qwen3.5 的 text_config)
+        text_cfg = cfg.get("text_config", cfg)
+
+        # 如果模型名没解析到激活参数量，尝试从 config 计算
+        if num_active_params_b is None and total_params_b is not None:
+            num_experts = text_cfg.get("num_local_experts") or text_cfg.get("num_experts")
+            num_experts_per_tok = text_cfg.get("num_experts_per_tok")
+            if num_experts and num_experts_per_tok and num_experts > 1:
+                # MoE: 激活参数 ≈ 非 MoE 部分 + MoE 部分 × (activated/total)
+                # 简化估算: active ≈ total × (experts_per_tok / num_experts)
+                # 但实际上还有 shared expert 和 attention 等非 MoE 参数
+                hidden_size = text_cfg.get("hidden_size", 0)
+                num_layers = text_cfg.get("num_hidden_layers", 0)
+                vocab_size = text_cfg.get("vocab_size", 0)
+                moe_intermediate = text_cfg.get("moe_intermediate_size", text_cfg.get("intermediate_size", 0))
+                shared_intermediate = text_cfg.get("shared_expert_intermediate_size", 0)
+
+                if hidden_size and num_layers and moe_intermediate:
+                    # 非 MoE 参数 (embedding + attention + layernorm)
+                    embed_params = vocab_size * hidden_size * 2
+                    head_dim = text_cfg.get("head_dim", hidden_size // text_cfg.get("num_attention_heads", 1))
+                    num_heads = text_cfg.get("num_attention_heads", 1)
+                    num_kv_heads = text_cfg.get("num_key_value_heads", num_heads)
+                    attn_params_per_layer = hidden_size * (num_heads * head_dim + 2 * num_kv_heads * head_dim + num_heads * head_dim)
+                    norm_params_per_layer = 2 * hidden_size
+
+                    non_moe_per_layer = attn_params_per_layer + norm_params_per_layer
+                    total_non_moe = embed_params + non_moe_per_layer * num_layers
+
+                    # 激活的 MoE 参数
+                    expert_params = 3 * hidden_size * moe_intermediate
+                    active_expert_params_per_layer = expert_params * num_experts_per_tok
+                    shared_expert_params_per_layer = 3 * hidden_size * shared_intermediate if shared_intermediate else 0
+                    total_active_moe = (active_expert_params_per_layer + shared_expert_params_per_layer) * num_layers
+
+                    num_active_params_b = (total_non_moe + total_active_moe) / 1e9
+            else:
+                # Dense 模型
+                num_active_params_b = total_params_b
+
+        elif num_active_params_b is None and total_params_b is None:
+            # 模型名里没有参数量信息，尝试从 safetensors 获取
+            try:
+                from huggingface_hub import model_info
+                info = model_info(model_name)
+                if info.safetensors and hasattr(info.safetensors, "total"):
+                    total_params_b = info.safetensors.total / 1e9
+                    num_active_params_b = total_params_b
+            except Exception:
+                pass
+
+        # ---- 3. 推断量化精度 ----
+        quant_cfg = cfg.get("quantization_config") or text_cfg.get("quantization_config")
+        if quant_cfg and bytes_per_param is None:
+            quant_algo = (quant_cfg.get("quant_algo") or quant_cfg.get("quant_method") or "").lower()
+            if quant_algo in _QUANT_BYTES:
+                bytes_per_param = _QUANT_BYTES[quant_algo]
+            else:
+                # 检查 bits 字段
+                bits = quant_cfg.get("bits") or quant_cfg.get("num_bits")
+                if bits:
+                    bytes_per_param = int(bits) / 8.0
+
+    # ---- 4. 从模型名推断量化精度（优先于 torch_dtype，因为模型名更能反映实际量化） ----
+    if bytes_per_param is None:
+        name_lower = model_name.lower()
+        for pattern, bpp in _QUANT_BYTES.items():
+            if pattern in name_lower:
+                bytes_per_param = bpp
+                break
+
+    # ---- 5. 最后兜底：从 torch_dtype 推断（仅当以上方法都没有结果时） ----
+    if bytes_per_param is None and hf_config is not None:
+        cfg = hf_config.to_dict()
+        text_cfg = cfg.get("text_config", cfg)
+        torch_dtype = cfg.get("torch_dtype") or text_cfg.get("dtype")
+        if torch_dtype:
+            dtype_lower = str(torch_dtype).lower()
+            if dtype_lower in _QUANT_BYTES:
+                bytes_per_param = _QUANT_BYTES[dtype_lower]
+
+    # Dense 模型且没解析到激活参数
+    if num_active_params_b is None and total_params_b is not None:
+        num_active_params_b = total_params_b
+
+    return num_active_params_b, bytes_per_param
+
 # 全局变量
 global_result_collector = None
 global_gpu_monitor = None
@@ -65,6 +236,10 @@ class GPUMonitor:
         self._running = False
         self._thread: Optional[threading.Thread] = None
 
+        self.gpu_name: str = ""
+        self.peak_tflops: Optional[float] = None
+        self.hbm_bandwidth_tbs: Optional[float] = None
+
         if self.handles:
             mem_info = nvmlDeviceGetMemoryInfo(self.handles[0][1])
             self._mem_total = mem_info.total / (1024 ** 3)
@@ -72,6 +247,12 @@ class GPUMonitor:
                 self._power_limit = nvmlDeviceGetPowerManagementLimit(self.handles[0][1]) / 1000.0
             except Exception:
                 self._power_limit = 0.0
+            try:
+                raw_name = nvmlDeviceGetName(self.handles[0][1])
+                self.gpu_name = raw_name.decode("utf-8") if isinstance(raw_name, bytes) else raw_name
+            except Exception:
+                self.gpu_name = ""
+            self.peak_tflops, self.hbm_bandwidth_tbs = lookup_gpu_specs(self.gpu_name)
 
     def start(self):
         self._running = True
@@ -394,9 +575,20 @@ class ClientManager:
         """获取或创建client实例"""
         with self._lock:
             if self._client is None:
+                import httpx
                 self._client = openai.AsyncOpenAI(
                     base_url=ep_config["api_base"],
-                    api_key=ep_config["api_key"]
+                    api_key=ep_config["api_key"],
+                    timeout=openai.Timeout(connect=600.0, read=3600.0, write=600.0, pool=600.0),
+                    max_retries=0,
+                    http_client=httpx.AsyncClient(
+                        limits=httpx.Limits(
+                            max_connections=2000,
+                            max_keepalive_connections=500,
+                            keepalive_expiry=300,
+                        ),
+                        timeout=httpx.Timeout(connect=600.0, read=3600.0, write=600.0, pool=600.0),
+                    ),
                 )
             return self._client
     
@@ -567,6 +759,15 @@ class ResultCollector:
             if global_gpu_monitor is not None:
                 gpu_stats = global_gpu_monitor.get_and_reset()
             
+            # 获取 GPU 规格信息
+            _peak_tflops = None
+            _hbm_bw = None
+            _gpu_name = None
+            if global_gpu_monitor is not None:
+                _peak_tflops = global_gpu_monitor.peak_tflops
+                _hbm_bw = global_gpu_monitor.hbm_bandwidth_tbs
+                _gpu_name = global_gpu_monitor.gpu_name
+
             # 分析结果
             results_analysis(
                 self.query_results,
@@ -577,6 +778,11 @@ class ResultCollector:
                 concur_requests=concur_requests,
                 json_output=args.json_output,
                 gpu_stats=gpu_stats,
+                num_active_params=self.ep_config.get("num_active_params"),
+                bytes_per_param=self.ep_config.get("bytes_per_param", 2.0),
+                peak_tflops=_peak_tflops,
+                hbm_bandwidth_tbs=_hbm_bw,
+                gpu_name=_gpu_name,
             )
             
             # 重置统计
@@ -912,7 +1118,9 @@ def replay_thread(ep_config: dict = None, replay_mode: str = "timestamp",
         raise
 
 def results_analysis(
-    query_results, elts, model, concur_requests=None, qps=None, actual_qps=None, json_output=None, gpu_stats=None
+    query_results, elts, model, concur_requests=None, qps=None, actual_qps=None,
+    json_output=None, gpu_stats=None, num_active_params=None, bytes_per_param=2.0,
+    peak_tflops=None, hbm_bandwidth_tbs=None, gpu_name=None,
 ):
     """分析请求结果并输出性能指标"""
     print("-------------------------")
@@ -950,6 +1158,8 @@ def results_analysis(
             ],
         )
     
+    json_record = {} if json_output else None
+
     # 计算成功率
     total_requests = len(df)
     successful_requests = len(df[df.valid == "OK"])
@@ -966,9 +1176,6 @@ def results_analysis(
         table.add_column("P95")
         table.add_column("P99")
         table.add_column("Max")
-
-        if json_output:
-            json_record = {}
 
         cdf["tokens_per_s"] = cdf.tokens_out / cdf.total_time
         mean_tokens_in = int(cdf["tokens_in"].mean())
@@ -1000,7 +1207,7 @@ def results_analysis(
         title += f"input_tokens={mean_tokens_in}, output_tokens={mean_tokens_out})"
         table.title = title
 
-        if json_output:
+        if json_record is not None:
             if concur_requests is not None:
                 json_record["concurrency"] = concur_requests
             if qps is not None:
@@ -1024,7 +1231,7 @@ def results_analysis(
                 f"{val.quantile(0.99):.3f}",
                 f"{val.max():.3f}",
             )
-            if json_output:
+            if json_record is not None:
                 json_record[name] = {
                     "unit": unit,
                     "min": val.min(),
@@ -1053,7 +1260,7 @@ def results_analysis(
             show_metric("GPU Power Peak", "W", pd.Series([max_power]))
             if power_limit > 0:
                 show_metric("GPU Power Limit", "W", pd.Series([power_limit]))
-            if json_output:
+            if json_record is not None:
                 json_record["gpu_utilization_avg"] = avg_util
                 json_record["gpu_memory_used_avg_gb"] = avg_mem
                 json_record["gpu_memory_peak_gb"] = max_mem
@@ -1061,6 +1268,38 @@ def results_analysis(
                 json_record["gpu_power_avg_w"] = avg_power
                 json_record["gpu_power_peak_w"] = max_power
                 json_record["gpu_power_limit_w"] = power_limit
+
+        # MFU / MBU 计算
+        if num_active_params is not None and num_active_params > 0:
+            decode_tokens_per_sec = total_output_tokens / (max(elts) if elts else 1)
+            params = num_active_params * 1e9
+            flops_per_token = 2 * params
+            actual_flops_per_sec = decode_tokens_per_sec * flops_per_token
+
+            model_bytes = params * bytes_per_param
+            actual_bytes_per_sec = decode_tokens_per_sec * model_bytes
+
+            if peak_tflops is not None and peak_tflops > 0:
+                mfu = actual_flops_per_sec / (peak_tflops * 1e12) * 100
+                show_metric("MFU", "%", pd.Series([mfu]))
+                if json_record is not None:
+                    json_record["mfu_percent"] = round(mfu, 4)
+
+            if hbm_bandwidth_tbs is not None and hbm_bandwidth_tbs > 0:
+                mbu = actual_bytes_per_sec / (hbm_bandwidth_tbs * 1e12) * 100
+                show_metric("MBU", "%", pd.Series([mbu]))
+                if json_record is not None:
+                    json_record["mbu_percent"] = round(mbu, 4)
+
+            if json_record is not None:
+                json_record["num_active_params_b"] = num_active_params
+                json_record["bytes_per_param"] = bytes_per_param
+                if gpu_name:
+                    json_record["gpu_name"] = gpu_name
+                if peak_tflops is not None:
+                    json_record["gpu_peak_tflops"] = peak_tflops
+                if hbm_bandwidth_tbs is not None:
+                    json_record["gpu_hbm_bandwidth_tbs"] = hbm_bandwidth_tbs
 
         console.print(table)
 
@@ -1075,7 +1314,7 @@ def results_analysis(
             for cause, count in exceptions_by_cause.items():
                 print(f" - {count}: {cause}")
 
-            if json_output:
+            if json_record is not None:
                 json_record["exceptions"] = {}
                 for cause, count in exceptions_by_cause.items():
                     json_record["exceptions"][cause] = count
@@ -1083,7 +1322,7 @@ def results_analysis(
     error_analysis(df)
     print("-------------------------")
 
-    if json_output:
+    if json_record is not None:
         json.dump(json_record, json_output_f)
         json_output_f.write("\n")
         json_output_f.close()
@@ -1095,13 +1334,32 @@ def main(args, sample_start, sample_end):
         # 设置日志级别
         set_logging_level(args.verbose)
         
+        # 自动检测模型参数信息（如果用户未手动指定）
+        num_active_params = args.num_active_params
+        bytes_per_param = args.bytes_per_param
+        user_specified_bpp = args.bytes_per_param != 2.0
+
+        if num_active_params is None or not user_specified_bpp:
+            print(f"  正在从 HuggingFace 自动检测模型参数信息 ({args.model}) ...")
+            detected_params, detected_bpp = auto_detect_model_params(args.model)
+            if num_active_params is None and detected_params is not None:
+                num_active_params = round(detected_params, 2)
+                print(f"    激活参数量: {num_active_params}B (自动检测)")
+            if not user_specified_bpp and detected_bpp is not None:
+                bytes_per_param = detected_bpp
+                print(f"    每参数字节数: {bytes_per_param} (自动检测)")
+            if num_active_params is None:
+                print("    未能检测激活参数量，MFU/MBU 将不会计算。可通过 --num-active-params 手动指定")
+
         # 创建配置
         ep_config = {
             "api_base": args.api_base,
             "api_key": args.api_key,
             "model": args.model,
             "use_chat": args.use_chat,
-            "max_tokens": args.max_tokens
+            "max_tokens": args.max_tokens,
+            "num_active_params": num_active_params,
+            "bytes_per_param": bytes_per_param,
         }
         
         # 创建全局结果收集器，用于在程序退出时保存结果
@@ -1228,6 +1486,11 @@ if __name__ == "__main__":
     # GPU 监控
     parser.add_argument("--gpu-indices", type=str, default=None,
                         help="Comma-separated GPU indices to monitor (e.g., '0,1'). Default: all GPUs")
+    # MFU/MBU 计算
+    parser.add_argument("--num-active-params", type=float, default=None,
+                        help="模型激活参数量（单位: 十亿/Billion）。MoE 模型填激活参数量。用于计算 MFU/MBU")
+    parser.add_argument("--bytes-per-param", type=float, default=2.0,
+                        help="每个参数的字节数（BF16=2, FP8=1, FP4/NVFP4=0.5）。默认 2.0")
     
     args = parser.parse_args()
     
